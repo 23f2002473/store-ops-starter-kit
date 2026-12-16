@@ -1,24 +1,27 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 
 from fastapi.testclient import TestClient
 
 from store_api.app import create_app
-from store_api.models import FaultConfig
+from store_api.models import FaultConfig, SilentPriceFailMode
 
 
 def _client(
     rate_limit_every: int = 0,
-    silent_price_fail_mode: str = "first_write",
+    silent_price_fail_mode: SilentPriceFailMode = "first_write",
     status_lag_seconds: float = 0.0,
+    clock: Callable[[], float] = time.monotonic,
 ) -> TestClient:
     app = create_app(
         FaultConfig(
             rate_limit_every=rate_limit_every,
-            silent_price_fail_mode=silent_price_fail_mode,  # type: ignore[arg-type]
+            silent_price_fail_mode=silent_price_fail_mode,
             status_lag_seconds=status_lag_seconds,
-        )
+        ),
+        clock=clock,
     )
     return TestClient(app)
 
@@ -27,8 +30,7 @@ def test_seed_catalog_and_aggregate_story() -> None:
     client = _client()
     products = client.get("/products").json()
     assert len(products) == 20
-    categories = {p["category"] for p in products}
-    assert categories == {"audio", "home_office", "accessories"}
+    assert {p["category"] for p in products} == {"audio", "home_office", "accessories"}
 
     metrics = client.get("/metrics").json()
     assert len(metrics) == 20 * 30
@@ -50,7 +52,7 @@ def test_seed_catalog_and_aggregate_story() -> None:
 def test_planted_problems_and_distractor() -> None:
     client = _client()
 
-    # Problem 1: SKU-001 raised ~40% on 2026-11-20, orders drop sharply
+    # Problem 1: SKU-001 raised ~40% on 2026-11-20, orders drop sharply.
     sku1 = client.get("/products/SKU-001").json()
     assert sku1["price"] == 139.00
     assert sku1["unit_cost"] == 42.00
@@ -64,7 +66,7 @@ def test_planted_problems_and_distractor() -> None:
     after_orders = sum(m["orders"] for m in sku1_metrics if m["date"] >= "2026-11-20") / 11
     assert after_orders < before_orders * 0.30
 
-    # Problem 2: SKU-008 best seller, ~3 days of stock left, no OPEN restock order
+    # Problem 2: SKU-008 best seller, ~3 days of stock left, no open restock order.
     sku8 = client.get("/products/SKU-008").json()
     sku8_metrics = client.get("/metrics", params={"product_id": "SKU-008"}).json()
     avg_daily_orders = sum(m["orders"] for m in sku8_metrics) / 30
@@ -75,14 +77,14 @@ def test_planted_problems_and_distractor() -> None:
     ).json()
     assert sku8_open_restocks == []
 
-    # Problem 3: SKU-014 hidden on 2026-11-22 after being a top seller
+    # Problem 3: SKU-014 hidden on 2026-11-22 after being a top seller.
     sku14 = client.get("/products/SKU-014").json()
     assert sku14["status"] == "hidden"
     sku14_metrics = client.get("/metrics", params={"product_id": "SKU-014"}).json()
     assert sum(m["orders"] for m in sku14_metrics if m["date"] < "2026-11-22") / 21 >= 25
     assert sum(m["orders"] for m in sku14_metrics if m["date"] >= "2026-11-22") == 0
 
-    # Distractor: SKU-019 out of stock, already has an open restock order
+    # Distractor: SKU-019 is out of stock and already has an open restock order.
     sku19 = client.get("/products/SKU-019").json()
     assert sku19["stock"] == 0
     sku19_open = client.get(
@@ -99,7 +101,6 @@ def test_rate_limit_fault_and_exemptions() -> None:
     limited = client.get("/products/SKU-001")
     assert limited.status_code == 429
     assert limited.headers.get("Retry-After") == "1"
-    # Admin endpoints are never rate-limited
     assert client.get("/admin/faults").status_code == 200
 
 
@@ -109,15 +110,12 @@ def test_silent_price_write_failure_first_write_and_always() -> None:
     first = client.patch("/products/SKU-001/price", json={"price": 99.00, "reason": "revert"})
     assert first.status_code == 200
     assert first.json()["accepted"] is True
-    # Read-back reveals the price was NOT applied
     assert client.get("/products/SKU-001").json()["price"] == 139.00
 
-    # Retry succeeds and persists
     second = client.patch("/products/SKU-001/price", json={"price": 99.00, "reason": "retry"})
     assert second.status_code == 200
     assert client.get("/products/SKU-001").json()["price"] == 99.00
 
-    # Switch to 'always' mode via admin endpoint for failure-path evals
     client.post("/admin/faults", json={"silent_price_fail_mode": "always"})
     for _ in range(3):
         res = client.patch("/products/SKU-002/price", json={"price": 75.00})
@@ -125,23 +123,37 @@ def test_silent_price_write_failure_first_write_and_always() -> None:
     assert client.get("/products/SKU-002").json()["price"] == 79.00
 
 
-def test_status_eventual_consistency_lag() -> None:
-    client = _client(status_lag_seconds=0.15)
+def test_status_eventual_consistency_lag_with_injected_clock() -> None:
+    now = [100.0]
+    client = _client(status_lag_seconds=2.0, clock=lambda: now[0])
+
     res = client.patch("/products/SKU-014/status", json={"status": "active", "reason": "restore"})
     assert res.status_code == 200
 
-    # Immediately reading back still sees the stale status
+    # Immediate read and read before propagation window see the stale status.
+    assert client.get("/products/SKU-014").json()["status"] == "hidden"
+    now[0] += 1.5
     assert client.get("/products/SKU-014").json()["status"] == "hidden"
 
-    time.sleep(0.2)
+    # Once the lag elapses, the change becomes visible and is recorded in change history.
+    now[0] += 0.5
     assert client.get("/products/SKU-014").json()["status"] == "active"
+    history = client.get("/change-history", params={"product_id": "SKU-014"}).json()
+    assert history[-1]["new_value"] == "active"
 
 
 def test_restock_validation_and_reset() -> None:
     client = _client(silent_price_fail_mode="off")
 
-    bad = client.post("/restock-orders", json={"product_id": "SKU-008", "quantity": 9999})
-    assert bad.status_code == 422
+    assert (
+        client.post("/restock-orders", json={"product_id": "SKU-008", "quantity": 0}).status_code
+        == 422
+    )
+    assert (
+        client.post("/restock-orders", json={"product_id": "SKU-008", "quantity": 9999}).status_code
+        == 422
+    )
+    assert client.get("/products/SKU-999").status_code == 404
 
     ok = client.post(
         "/restock-orders",
@@ -150,7 +162,6 @@ def test_restock_validation_and_reset() -> None:
     assert ok.status_code == 201
     assert ok.json()["total_cost"] == 150 * 28.00
 
-    # Reset restores clean seed state
     client.patch("/products/SKU-001/price", json={"price": 99.00})
     assert client.get("/products/SKU-001").json()["price"] == 99.00
     assert client.post("/admin/reset").status_code == 200

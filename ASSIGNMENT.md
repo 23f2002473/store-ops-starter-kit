@@ -1,6 +1,7 @@
 # Take-Home Assignment: Store Operations Agent
 
 **Role:** AI Engineer - Agentic Systems (1-3 Years)
+**Starter Kit:** https://github.com/ExpressAnalytics/store-ops-starter-kit
 **Expected Effort:** ~6-8 hours (take 2-3 days around your schedule)
 **Submission:** GitHub repository (public, or private with Express Analytics reviewers invited) + README
 **Stack:** Python, FastAPI; your own lightweight agent loop or LangGraph

@@ -4,7 +4,7 @@ import hashlib
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from store_api.models import ChangeEvent, DailyMetric, Product, RestockOrder
+from store_api.models import ChangeEvent, DailyMetric, Product, ProductStatus, RestockOrder
 
 WINDOW_START = date(2026, 11, 1)
 WINDOW_DAYS = 30
@@ -21,27 +21,27 @@ class _ProductSpec:
     price: float
     unit_cost: float
     stock: int
-    status: str
+    status: ProductStatus
     supplier_max_restock: int
     base_views: int
     base_atc_rate: float
-    base_conv_rate: float  # orders / page_views
+    base_conv_rate: float
 
 
 _SPECS: tuple[_ProductSpec, ...] = (
-    # Audio (7 products) — SKU-001 is Planted Problem #1 (40% price hike 10 days ago)
+    # Audio (7 products). SKU-001 had a 40% price hike on 2026-11-20.
     _ProductSpec(
         id="SKU-001",
         name="AeroPod Pro Wireless Earbuds",
         category="audio",
-        price=139.00,  # raised from 99.00 on 2026-11-20
+        price=139.00,
         unit_cost=42.00,
         stock=310,
         status="active",
         supplier_max_restock=500,
         base_views=420,
         base_atc_rate=0.17,
-        base_conv_rate=0.076,  # ~32 orders/day before hike
+        base_conv_rate=0.076,
     ),
     _ProductSpec(
         id="SKU-002",
@@ -121,20 +121,19 @@ _SPECS: tuple[_ProductSpec, ...] = (
         base_atc_rate=0.18,
         base_conv_rate=0.075,
     ),
-    # Home Office (7 products) — SKU-008 is Problem #2 (stockout in ~3 days),
-    # SKU-014 is Problem #3 (top seller hidden on 2026-11-22)
+    # Home Office (7 products). SKU-008 is ~3 days from stockout; SKU-014 was hidden on 2026-11-22.
     _ProductSpec(
         id="SKU-008",
         name="Luma Desk Lamp Pro",
         category="home_office",
         price=74.00,
         unit_cost=28.00,
-        stock=105,  # ~35 orders/day -> ~3 days remaining, no open restock
+        stock=105,
         status="active",
         supplier_max_restock=400,
         base_views=435,
         base_atc_rate=0.18,
-        base_conv_rate=0.0805,  # ~35 orders/day
+        base_conv_rate=0.0805,
     ),
     _ProductSpec(
         id="SKU-009",
@@ -208,13 +207,13 @@ _SPECS: tuple[_ProductSpec, ...] = (
         price=58.00,
         unit_cost=18.00,
         stock=240,
-        status="hidden",  # hidden on 2026-11-22 by catalog_import_v2
+        status="hidden",
         supplier_max_restock=500,
         base_views=365,
         base_atc_rate=0.17,
-        base_conv_rate=0.082,  # ~30 orders/day before hidden
+        base_conv_rate=0.082,
     ),
-    # Accessories (6 products) — SKU-019 is an out-of-stock product with an open restock order
+    # Accessories (6 products). SKU-019 is out of stock with an open restock order (RO-002).
     _ProductSpec(
         id="SKU-015",
         name="VoltHub 7-in-1 USB-C Dock",
@@ -273,7 +272,7 @@ _SPECS: tuple[_ProductSpec, ...] = (
         category="accessories",
         price=18.00,
         unit_cost=6.00,
-        stock=0,  # out of stock since 2026-11-26; open restock RO-002 exists
+        stock=0,
         status="active",
         supplier_max_restock=600,
         base_views=140,
@@ -296,14 +295,74 @@ _SPECS: tuple[_ProductSpec, ...] = (
 )
 
 
-def _jitter(sku: str, day_idx: int, spread: float = 0.06) -> float:
-    """Deterministic multiplier in [1 - spread, 1 + spread] for realistic daily variation."""
+def _jitter(sku: str, day_idx: int, spread: float = 0.05) -> float:
+    """Return a deterministic multiplier in [1 - spread, 1 + spread]."""
     digest = hashlib.sha256(f"{sku}:{day_idx}".encode()).digest()
-    unit = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF  # [0.0, 1.0]
+    unit = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF
     return 1.0 + (unit * 2.0 - 1.0) * spread
 
 
+def _daily_metric_for_spec(spec: _ProductSpec, current_day: date, day_idx: int) -> DailyMetric:
+    """Generate one deterministic daily metric row for a product."""
+    day_str = current_day.isoformat()
+    # Mild traffic lift across remaining active items after SKU-014 is hidden keeps
+    # store-wide traffic roughly flat while aggregate revenue drops ~20%.
+    traffic_shift = 1.11 if current_day >= HIDDEN_DATE else 1.0
+    j_views = _jitter(spec.id, day_idx)
+    j_conv = _jitter(f"{spec.id}:conv", day_idx)
+
+    if spec.id == "SKU-014" and current_day >= HIDDEN_DATE:
+        return DailyMetric(
+            date=day_str, product_id=spec.id, page_views=0, add_to_carts=0, orders=0, revenue=0.0
+        )
+
+    if spec.id == "SKU-001":
+        views = round(spec.base_views * j_views)
+        if current_day >= PRICE_HIKE_DATE:
+            atc = round(views * 0.048 * j_conv)
+            orders = max(1, round(views * 0.0165 * j_conv))
+            unit_price = 139.00
+        else:
+            atc = round(views * spec.base_atc_rate * j_conv)
+            orders = round(views * spec.base_conv_rate * j_conv)
+            unit_price = 99.00
+        return DailyMetric(
+            date=day_str,
+            product_id=spec.id,
+            page_views=views,
+            add_to_carts=atc,
+            orders=orders,
+            revenue=round(orders * unit_price, 2),
+        )
+
+    if spec.id == "SKU-019" and current_day >= OOS_DATE:
+        views = round(spec.base_views * traffic_shift * j_views)
+        return DailyMetric(
+            date=day_str,
+            product_id=spec.id,
+            page_views=views,
+            add_to_carts=0,
+            orders=0,
+            revenue=0.0,
+        )
+
+    # Keep SKU-008 steady around ~35 orders/day so 105 stock equals ~3.0 days remaining.
+    scale = 1.0 if spec.id == "SKU-008" else traffic_shift
+    views = round(spec.base_views * scale * j_views)
+    atc = round(views * spec.base_atc_rate * j_conv)
+    orders = round(views * spec.base_conv_rate * j_conv)
+    return DailyMetric(
+        date=day_str,
+        product_id=spec.id,
+        page_views=views,
+        add_to_carts=atc,
+        orders=orders,
+        revenue=round(orders * spec.price, 2),
+    )
+
+
 def build_seed_products() -> dict[str, Product]:
+    """Return the initial 20-product catalog keyed by product ID."""
     return {
         spec.id: Product(
             id=spec.id,
@@ -312,7 +371,7 @@ def build_seed_products() -> dict[str, Product]:
             price=spec.price,
             unit_cost=spec.unit_cost,
             stock=spec.stock,
-            status=spec.status,  # type: ignore[arg-type]
+            status=spec.status,
             supplier_max_restock=spec.supplier_max_restock,
         )
         for spec in _SPECS
@@ -320,6 +379,7 @@ def build_seed_products() -> dict[str, Product]:
 
 
 def build_seed_change_history() -> list[ChangeEvent]:
+    """Return the initial price and status audit log."""
     return [
         ChangeEvent(
             id="CHG-001",
@@ -365,6 +425,7 @@ def build_seed_change_history() -> list[ChangeEvent]:
 
 
 def build_seed_restock_orders() -> list[RestockOrder]:
+    """Return the initial restock orders."""
     return [
         RestockOrder(
             id="RO-001",
@@ -390,59 +451,9 @@ def build_seed_restock_orders() -> list[RestockOrder]:
 
 
 def build_seed_metrics() -> list[DailyMetric]:
-    metrics: list[DailyMetric] = []
-    for day_idx in range(WINDOW_DAYS):
-        current_day = WINDOW_START + timedelta(days=day_idx)
-        day_str = current_day.isoformat()
-        # Mild traffic lift across remaining active products after SKU-014 is hidden
-        # so aggregate store traffic stays roughly flat while revenue drops ~20%.
-        traffic_shift = 1.11 if current_day >= HIDDEN_DATE else 1.0
-
-        for spec in _SPECS:
-            j_views = _jitter(spec.id, day_idx, spread=0.05)
-            j_conv = _jitter(f"{spec.id}:conv", day_idx, spread=0.05)
-
-            if spec.id == "SKU-014" and current_day >= HIDDEN_DATE:
-                views = 0
-                atc = 0
-                orders = 0
-                revenue = 0.0
-            elif spec.id == "SKU-001":
-                views = round(spec.base_views * j_views)
-                if current_day >= PRICE_HIKE_DATE:
-                    atc = round(views * 0.048 * j_conv)
-                    orders = max(1, round(views * 0.0165 * j_conv))  # ~7 orders/day
-                    unit_price = 139.00
-                else:
-                    atc = round(views * spec.base_atc_rate * j_conv)
-                    orders = round(views * spec.base_conv_rate * j_conv)  # ~32 orders/day
-                    unit_price = 99.00
-                revenue = round(orders * unit_price, 2)
-            elif spec.id == "SKU-019" and current_day >= OOS_DATE:
-                views = round(spec.base_views * traffic_shift * j_views)
-                atc = 0
-                orders = 0
-                revenue = 0.0
-            elif spec.id == "SKU-008":
-                # Keep SKU-008 steady around ~35 orders/day so 105 stock == ~3.0 days left
-                views = round(spec.base_views * j_views)
-                atc = round(views * spec.base_atc_rate * j_conv)
-                orders = round(views * spec.base_conv_rate * j_conv)
-                revenue = round(orders * spec.price, 2)
-            else:
-                views = round(spec.base_views * traffic_shift * j_views)
-                atc = round(views * spec.base_atc_rate * j_conv)
-                orders = round(views * spec.base_conv_rate * j_conv)
-                revenue = round(orders * spec.price, 2)
-
-            metrics.append(
-                DailyMetric(
-                    date=day_str,
-                    product_id=spec.id,
-                    page_views=views,
-                    add_to_carts=atc,
-                    orders=orders,
-                    revenue=revenue,
-                )
-            )
-    return metrics
+    """Return 30 days of deterministic daily metrics for all 20 products."""
+    return [
+        _daily_metric_for_spec(spec, WINDOW_START + timedelta(days=day_idx), day_idx)
+        for day_idx in range(WINDOW_DAYS)
+        for spec in _SPECS
+    ]

@@ -1,6 +1,7 @@
 # Take-Home Assignment (Intern): Store Operations Agent
 
 **Role:** AI Engineering Intern - Agentic Systems
+**Starter Kit:** https://github.com/ExpressAnalytics/store-ops-starter-kit
 **Expected Effort:** ~3-4 hours (take 2 days around your classes or schedule)
 **Submission:** GitHub repository (public, or private with Express Analytics reviewers invited) + README
 **Stack:** Python (FastAPI or CLI); any LLM provider (OpenAI, Anthropic, Gemini, Groq, etc.)

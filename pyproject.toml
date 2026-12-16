@@ -33,3 +33,30 @@ testpaths = ["tests"]
 [tool.ruff]
 target-version = "py311"
 line-length = 100
+
+[tool.ruff.lint]
+extend-select = [
+    "B",
+    "BLE001",
+    "C4",
+    "C901",
+    "ERA001",
+    "I",
+    "N",
+    "PLR0911",
+    "PLR0912",
+    "PLR0913",
+    "PLR0915",
+    "RET",
+    "SIM",
+    "UP",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.isort]
+known-first-party = ["store_api"]
+
+[tool.ruff.lint.pylint]
+max-args = 7
