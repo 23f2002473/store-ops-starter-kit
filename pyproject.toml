@@ -6,29 +6,37 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
+    "httpx>=0.28.0",
     "pydantic>=2.10.0",
     "uvicorn>=0.32.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "httpx>=0.28.0",
     "pytest>=8.3.0",
     "ruff>=0.8.0",
+]
+# Provider SDKs are optional: with no key the agent falls back to the
+# deterministic rule-based planner, so setup and evals work offline.
+llm = [
+    "anthropic>=0.40.0",
+    "openai>=1.50.0",
 ]
 
 [project.scripts]
 store-api = "store_api.app:run"
+store-agent = "agent.service:run"
 
 [build-system]
 requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["store_api"]
+packages = ["store_api", "agent"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "evals"]
+filterwarnings = ["ignore::DeprecationWarning"]
 
 [tool.ruff]
 target-version = "py311"
@@ -56,7 +64,7 @@ extend-select = [
 max-complexity = 10
 
 [tool.ruff.lint.isort]
-known-first-party = ["store_api"]
+known-first-party = ["store_api", "agent"]
 
 [tool.ruff.lint.pylint]
 max-args = 7
